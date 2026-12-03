@@ -7,9 +7,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui videoio)
 find_package(Threads REQUIRED)
 
-add_executable(video_osd src/main.cpp)
+add_executable(video_osd
+    src/main.cpp
+    src/App.cpp
+    src/CameraSource.cpp
+    src/Renderer.cpp
+)
+
+target_include_directories(video_osd PRIVATE src)
 
 target_link_libraries(video_osd PRIVATE
     ${OpenCV_LIBS}
     Threads::Threads
 )
+
+target_compile_options(video_osd PRIVATE -O3 -Wall -Wextra)
+
