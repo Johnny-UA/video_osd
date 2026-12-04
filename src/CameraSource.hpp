@@ -3,6 +3,7 @@
 #include "Frame.hpp"
 #include <opencv2/videoio.hpp>
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 struct CameraConfig {
@@ -21,6 +22,7 @@ public:
     CameraSource& operator=(const CameraSource&) = delete;
 
     bool is_open() const noexcept { return opened_; }
+    bool start();
     void stop();
 
 private:
@@ -28,6 +30,7 @@ private:
 
     FrameSlot& slot_;
     cv::VideoCapture cap_;
+    std::mutex stop_mtx_;
     std::atomic<bool> running_{false};
     std::thread worker_;
     bool opened_ = false;

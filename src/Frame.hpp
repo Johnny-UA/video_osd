@@ -1,7 +1,6 @@
 #pragma once
 
 #include <opencv2/core/mat.hpp>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -12,13 +11,18 @@ struct Frame {
     cv::Mat image;
     std::chrono::steady_clock::time_point capture_time{};
     double capture_fps = 0.0;
-    uint64_t seq = 0;
     uint64_t dropped_total = 0;
+};
+
+enum class PopStatus {
+    Ready,
+    Timeout,
+    Stopped,
 };
 
 class FrameSlot {
 public:
-    void push(cv::Mat&& img,
+    void push(cv::Mat& img,
               std::chrono::steady_clock::time_point capture_time,
               double capture_fps) {
         {
@@ -26,29 +30,34 @@ public:
             if (has_unread_) {
                 dropped_total_++;
             }
-            latest_.image = std::move(img);
+            std::swap(latest_.image, img);
             latest_.capture_time = capture_time;
             latest_.capture_fps = capture_fps;
-            latest_.seq = ++seq_;
             latest_.dropped_total = dropped_total_;
             has_unread_ = true;
         }
         cv_.notify_one();
     }
 
-    bool wait_pop(Frame& out) {
+    PopStatus wait_pop_for(Frame& out, std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mtx_);
-        cv_.wait(lock, [this]() {
+        cv_.wait_for(lock, timeout, [this]() {
             return has_unread_ || stopped_;
         });
 
         if (stopped_ && !has_unread_) {
-            return false;
+            return PopStatus::Stopped;
+        }
+        if (!has_unread_) {
+            return PopStatus::Timeout;
         }
 
-        out = std::move(latest_);
+        std::swap(out.image, latest_.image);
+        out.capture_time = latest_.capture_time;
+        out.capture_fps = latest_.capture_fps;
+        out.dropped_total = latest_.dropped_total;
         has_unread_ = false;
-        return true;
+        return PopStatus::Ready;
     }
 
     void stop() {
@@ -63,7 +72,6 @@ private:
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     Frame latest_;
-    uint64_t seq_ = 0;
     uint64_t dropped_total_ = 0;
     bool has_unread_ = false;
     bool stopped_ = false;

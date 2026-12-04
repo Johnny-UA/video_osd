@@ -21,5 +21,8 @@ target_link_libraries(video_osd PRIVATE
     Threads::Threads
 )
 
-target_compile_options(video_osd PRIVATE -O3 -Wall -Wextra)
+target_compile_options(video_osd PRIVATE
+    -Wall -Wextra
+    $<$<NOT:$<CONFIG:Debug>>:-O3>
+)
 
