@@ -77,6 +77,7 @@ bool Renderer::render(Frame& frame) {
         double dt = std::chrono::duration<double>(now - last_render_).count();
         if (dt > 1e-4) {
             double inst_fps = 1.0 / dt;
+            // Smooth frame-time jitter in the displayed render rate.
             double alpha = 1.0 - std::exp(-dt / 0.5);
             render_fps_ = (render_fps_ == 0.0) ? inst_fps
                                                : ((1.0 - alpha) * render_fps_ + alpha * inst_fps);
@@ -84,6 +85,7 @@ bool Renderer::render(Frame& frame) {
     }
     last_render_ = now;
 
+    // Measure end-to-end latency from capture timestamp to rendering.
     double latency_ms = std::max(
         0.0, std::chrono::duration<double, std::milli>(now - frame.capture_time).count());
 

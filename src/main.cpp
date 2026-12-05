@@ -37,6 +37,7 @@ void print_usage(std::ostream& out, const char* prog) {
 int main(int argc, char** argv) {
     AppConfig cfg;
 
+    // Let help succeed even when other arguments are invalid.
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "-h" || std::string(argv[i]) == "--help") {
             print_usage(std::cout, argv[0]);

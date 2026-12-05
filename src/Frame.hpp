@@ -22,6 +22,7 @@ enum class PopStatus {
 
 class FrameSlot {
 public:
+    // Keep only the newest frame; swapping Mats avoids copying image buffers.
     void push(cv::Mat& img,
               std::chrono::steady_clock::time_point capture_time,
               double capture_fps) {
