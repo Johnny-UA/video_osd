@@ -17,6 +17,50 @@ void set_prop_checked(cv::VideoCapture& cap, int prop, double value, const char*
                   << " to " << value << "\n";
     }
 }
+
+bool set_v4l2_frame_rate(int device_index, int requested_fps, double& actual_fps) {
+    const std::string dev_path = "/dev/video" + std::to_string(device_index);
+    const int fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) {
+        std::cerr << "[CameraSource] Warning: could not open " << dev_path
+                  << " to configure frame rate: " << std::strerror(errno) << "\n";
+        return false;
+    }
+
+    v4l2_streamparm parm{};
+    parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    bool configured = false;
+    if (::ioctl(fd, VIDIOC_G_PARM, &parm) < 0) {
+        std::cerr << "[CameraSource] Warning: VIDIOC_G_PARM failed: "
+                  << std::strerror(errno) << "\n";
+    } else if (!(parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
+        std::cerr << "[CameraSource] Warning: camera does not support setting a frame interval\n";
+    } else {
+        parm.parm.capture.timeperframe.numerator = 1;
+        parm.parm.capture.timeperframe.denominator = static_cast<__u32>(requested_fps);
+        if (::ioctl(fd, VIDIOC_S_PARM, &parm) < 0) {
+            std::cerr << "[CameraSource] Warning: VIDIOC_S_PARM for " << requested_fps
+                      << " FPS failed: " << std::strerror(errno) << "\n";
+        } else {
+            v4l2_streamparm negotiated{};
+            negotiated.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if (::ioctl(fd, VIDIOC_G_PARM, &negotiated) < 0) {
+                std::cerr << "[CameraSource] Warning: could not read negotiated frame interval: "
+                          << std::strerror(errno) << "\n";
+            } else {
+                const auto& interval = negotiated.parm.capture.timeperframe;
+                if (interval.numerator != 0 && interval.denominator != 0) {
+                    actual_fps = static_cast<double>(interval.denominator) /
+                                 static_cast<double>(interval.numerator);
+                    configured = true;
+                }
+            }
+        }
+    }
+
+    ::close(fd);
+    return configured;
+}
 } // namespace
 
 CameraSource::CameraSource(const CameraConfig& cfg, FrameSlot& slot)
@@ -56,6 +100,9 @@ CameraSource::CameraSource(const CameraConfig& cfg, FrameSlot& slot)
     set_prop_checked(cap_, cv::CAP_PROP_FRAME_HEIGHT, cfg.height, "CAP_PROP_FRAME_HEIGHT");
     set_prop_checked(cap_, cv::CAP_PROP_FPS, cfg.fps, "CAP_PROP_FPS");
 
+    double negotiated_fps = cap_.get(cv::CAP_PROP_FPS);
+    set_v4l2_frame_rate(cfg.device_index, cfg.fps, negotiated_fps);
+
     int fourcc = static_cast<int>(cap_.get(cv::CAP_PROP_FOURCC));
     char fourcc_str[5] = {
         static_cast<char>(fourcc & 0xFF),
@@ -67,9 +114,17 @@ CameraSource::CameraSource(const CameraConfig& cfg, FrameSlot& slot)
 
     std::cout << "[CameraSource] Opened "
               << cap_.get(cv::CAP_PROP_FRAME_WIDTH) << "x"
-              << cap_.get(cv::CAP_PROP_FRAME_HEIGHT) << " @ "
-              << cap_.get(cv::CAP_PROP_FPS) << " FPS | FOURCC: "
+              << cap_.get(cv::CAP_PROP_FRAME_HEIGHT) << " | requested FPS: "
+              << cfg.fps << " | negotiated FPS: "
+              << (negotiated_fps > 0.0 ? negotiated_fps : 0.0) << " | FOURCC: "
               << fourcc_str << "\n";
+
+    if (negotiated_fps > 0.0 &&
+        std::abs(negotiated_fps - cfg.fps) > cfg.fps * 0.01) {
+        std::cerr << "[CameraSource] Warning: requested " << cfg.fps
+                  << " FPS, camera negotiated " << negotiated_fps
+                  << " FPS; continuing at the camera rate\n";
+    }
 
     opened_ = true;
 }
