@@ -14,6 +14,7 @@ public:
 
     bool init();
     bool render(Frame& frame);
+    bool show_waiting(cv::Mat& last_image);
     bool poll_events();
 
 private:
@@ -22,6 +23,7 @@ private:
     std::string win_name_;
     bool fullscreen_ = false;
     bool window_open_ = false;
+    bool waiting_overlay_shown_ = false;
     std::chrono::steady_clock::time_point last_render_{};
     double render_fps_ = 0.0;
 };

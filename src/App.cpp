@@ -11,9 +11,6 @@ App::~App() {
 }
 
 int App::run(const volatile std::sig_atomic_t* stop_flag) {
-    if (!source_.is_open()) {
-        return -1;
-    }
     if (!renderer_.init() || !source_.start()) {
         stop();
         return -1;
@@ -26,8 +23,10 @@ int App::run(const volatile std::sig_atomic_t* stop_flag) {
             break;
         }
         if (status == PopStatus::Timeout) {
-            // Keep window events responsive even when the camera stops producing frames.
-            if (!renderer_.poll_events()) {
+            const bool keep_running = source_.is_connected()
+                                          ? renderer_.poll_events()
+                                          : renderer_.show_waiting(frame.image);
+            if (!keep_running) {
                 break;
             }
             continue;

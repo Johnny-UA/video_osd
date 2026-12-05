@@ -92,9 +92,46 @@ bool Renderer::render(Frame& frame) {
     try {
         draw_osd(frame.image, frame, latency_ms);
         cv::imshow(win_name_, frame.image);
+        waiting_overlay_shown_ = false;
     } catch (const cv::Exception& e) {
         std::cerr << "[Renderer] Render error: " << e.what() << "\n";
         return false;
+    }
+
+    return poll_events();
+}
+
+bool Renderer::show_waiting(cv::Mat& last_image) {
+    if (!window_open_) {
+        return false;
+    }
+
+    // Draw once per outage; render() clears this flag when frames resume.
+    if (!waiting_overlay_shown_) {
+        if (last_image.empty()) {
+            last_image = cv::Mat::zeros(720, 1280, CV_8UC3);
+        } else if (last_image.channels() == 1) {
+            cv::cvtColor(last_image, last_image, cv::COLOR_GRAY2BGR);
+        }
+
+        const std::string message = "Waiting for camera...";
+        const int font = cv::FONT_HERSHEY_SIMPLEX;
+        const double scale = std::clamp(last_image.cols / 1200.0, 0.6, 1.2);
+        const int thickness = std::max(2, static_cast<int>(scale * 2));
+        int baseline = 0;
+        const cv::Size text_size = cv::getTextSize(message, font, scale, thickness, &baseline);
+        const cv::Point origin((last_image.cols - text_size.width) / 2,
+                               (last_image.rows + text_size.height) / 2);
+
+        try {
+            cv::putText(last_image, message, origin, font, scale,
+                        cv::Scalar(0, 0, 255), thickness, cv::LINE_AA);
+            cv::imshow(win_name_, last_image);
+            waiting_overlay_shown_ = true;
+        } catch (const cv::Exception& e) {
+            std::cerr << "[Renderer] Waiting overlay error: " << e.what() << "\n";
+            return false;
+        }
     }
 
     return poll_events();

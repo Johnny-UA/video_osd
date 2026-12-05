@@ -14,8 +14,18 @@
 #include <vector>
 
 namespace {
-void set_prop_checked(cv::VideoCapture& cap, int prop, double value, const char* name) {
-    if (!cap.set(prop, value)) {
+void warn_if(bool enabled, const std::string& message) {
+    if (enabled) {
+        std::cerr << "[CameraSource] Warning: " << message << "\n";
+    }
+}
+
+void set_prop_checked(cv::VideoCapture& cap,
+                      int prop,
+                      double value,
+                      const char* name,
+                      bool log_warning = true) {
+    if (!cap.set(prop, value) && log_warning) {
         std::cerr << "[CameraSource] Warning: failed to set " << name
                   << " to " << value << "\n";
     }
@@ -25,6 +35,7 @@ struct CameraMode {
     int width = 0;
     int height = 0;
     double fps = 0.0;
+    bool device_openable = false;
     bool resolution_known = false;
 };
 
@@ -167,15 +178,17 @@ ResolutionCandidate find_closest_resolution(int fd, int requested_width, int req
 CameraMode configure_v4l2_mode(int device_index,
                                int requested_width,
                                int requested_height,
-                               int requested_fps) {
+                               int requested_fps,
+                               bool log_warnings) {
     CameraMode mode;
     const std::string dev_path = "/dev/video" + std::to_string(device_index);
     const int fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK);
     if (fd < 0) {
-        std::cerr << "[CameraSource] Warning: could not open " << dev_path
-                  << " to query camera modes: " << std::strerror(errno) << "\n";
+        warn_if(log_warnings, "could not open " + dev_path +
+                                  " to query camera modes: " + std::strerror(errno));
         return mode;
     }
+    mode.device_openable = true;
 
     v4l2_fmtdesc format{};
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -184,8 +197,7 @@ CameraMode configure_v4l2_mode(int device_index,
         format.index = index;
         if (::ioctl(fd, VIDIOC_ENUM_FMT, &format) < 0) {
             if (errno != EINVAL) {
-                std::cerr << "[CameraSource] Warning: VIDIOC_ENUM_FMT failed: "
-                          << std::strerror(errno) << "\n";
+                warn_if(log_warnings, "VIDIOC_ENUM_FMT failed: " + std::string(std::strerror(errno)));
             }
             break;
         }
@@ -206,43 +218,39 @@ CameraMode configure_v4l2_mode(int device_index,
             selected.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
             selected.fmt.pix.field = V4L2_FIELD_ANY;
             if (::ioctl(fd, VIDIOC_S_FMT, &selected) < 0) {
-                std::cerr << "[CameraSource] Warning: VIDIOC_S_FMT failed: "
-                          << std::strerror(errno) << "\n";
+                warn_if(log_warnings, "VIDIOC_S_FMT failed: " + std::string(std::strerror(errno)));
             } else if (selected.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG) {
-                std::cerr << "[CameraSource] Warning: camera did not accept MJPG format; "
-                             "letting OpenCV select a resolution\n";
+                warn_if(log_warnings, "camera did not accept MJPG format; letting OpenCV select a resolution");
             } else {
                 mode.width = static_cast<int>(selected.fmt.pix.width);
                 mode.height = static_cast<int>(selected.fmt.pix.height);
                 mode.resolution_known = true;
             }
         } else {
-            std::cerr << "[CameraSource] Warning: camera did not enumerate MJPG frame sizes\n";
+            warn_if(log_warnings, "camera did not enumerate MJPG frame sizes");
         }
     } else {
-        std::cerr << "[CameraSource] Warning: camera did not enumerate MJPG format; "
-                     "letting OpenCV select a resolution\n";
+        warn_if(log_warnings, "camera did not enumerate MJPG format; letting OpenCV select a resolution");
     }
 
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (::ioctl(fd, VIDIOC_G_PARM, &parm) < 0) {
-        std::cerr << "[CameraSource] Warning: VIDIOC_G_PARM failed: "
-                  << std::strerror(errno) << "\n";
+        warn_if(log_warnings, "VIDIOC_G_PARM failed: " + std::string(std::strerror(errno)));
     } else if (!(parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
-        std::cerr << "[CameraSource] Warning: camera does not support setting a frame interval\n";
+        warn_if(log_warnings, "camera does not support setting a frame interval");
     } else {
         parm.parm.capture.timeperframe.numerator = 1;
         parm.parm.capture.timeperframe.denominator = static_cast<__u32>(requested_fps);
         if (::ioctl(fd, VIDIOC_S_PARM, &parm) < 0) {
-            std::cerr << "[CameraSource] Warning: VIDIOC_S_PARM for " << requested_fps
-                      << " FPS failed: " << std::strerror(errno) << "\n";
+            warn_if(log_warnings, "VIDIOC_S_PARM for " + std::to_string(requested_fps) +
+                                      " FPS failed: " + std::strerror(errno));
         } else {
             v4l2_streamparm negotiated{};
             negotiated.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             if (::ioctl(fd, VIDIOC_G_PARM, &negotiated) < 0) {
-                std::cerr << "[CameraSource] Warning: could not read camera frame interval: "
-                          << std::strerror(errno) << "\n";
+                warn_if(log_warnings, "could not read camera frame interval: " +
+                                          std::string(std::strerror(errno)));
             } else {
                 const auto& interval = negotiated.parm.capture.timeperframe;
                 if (interval.numerator != 0 && interval.denominator != 0) {
@@ -259,47 +267,52 @@ CameraMode configure_v4l2_mode(int device_index,
 } // namespace
 
 CameraSource::CameraSource(const CameraConfig& cfg, FrameSlot& slot)
-    : slot_(slot) {
-    if (cfg.device_index < 0 || cfg.width <= 0 || cfg.height <= 0 || cfg.fps <= 0) {
+    : cfg_(cfg), slot_(slot) {
+    config_valid_ = cfg_.device_index >= 0 && cfg_.width > 0 &&
+                    cfg_.height > 0 && cfg_.fps > 0;
+    if (!config_valid_) {
         std::cerr << "[CameraSource] Invalid camera configuration\n";
-        return;
     }
+}
 
+bool CameraSource::open_camera(bool log_warnings, bool log_summary) {
     // Configure before OpenCV opens the device; some drivers reject a second handle's S_PARM.
     CameraMode camera_mode = configure_v4l2_mode(
-        cfg.device_index, cfg.width, cfg.height, cfg.fps);
+        cfg_.device_index, cfg_.width, cfg_.height, cfg_.fps, log_warnings);
+    if (!camera_mode.device_openable) {
+        return false;
+    }
 
-    if (!cap_.open(cfg.device_index, cv::CAP_V4L2)) {
-        std::cerr << "[CameraSource] Failed to open /dev/video" << cfg.device_index << "\n";
-        return;
+    if (!cap_.open(cfg_.device_index, cv::CAP_V4L2)) {
+        return false;
     }
 
     // Lock constant FPS even in low light (disables exposure_dynamic_framerate)
-    set_prop_checked(cap_, cv::CAP_PROP_AUTO_EXPOSURE, 3, "CAP_PROP_AUTO_EXPOSURE");
-    const std::string dev_path = "/dev/video" + std::to_string(cfg.device_index);
+    set_prop_checked(cap_, cv::CAP_PROP_AUTO_EXPOSURE, 3, "CAP_PROP_AUTO_EXPOSURE", log_summary);
+    const std::string dev_path = "/dev/video" + std::to_string(cfg_.device_index);
     int fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK);
     if (fd >= 0) {
         v4l2_control ctrl{};
         ctrl.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
         ctrl.value = 0;
         if (::ioctl(fd, VIDIOC_S_CTRL, &ctrl) < 0) {
-            std::cerr << "[CameraSource] Warning: VIDIOC_S_CTRL(V4L2_CID_EXPOSURE_AUTO_PRIORITY) failed: "
-                      << std::strerror(errno) << "\n";
+            warn_if(log_summary, "VIDIOC_S_CTRL(V4L2_CID_EXPOSURE_AUTO_PRIORITY) failed: " +
+                                    std::string(std::strerror(errno)));
         }
         ::close(fd);
     } else {
-        std::cerr << "[CameraSource] Warning: could not open " << dev_path
-                  << " for V4L2 controls: " << std::strerror(errno) << "\n";
+        warn_if(log_summary, "could not open " + dev_path + " for V4L2 controls: " +
+                                std::strerror(errno));
     }
 
-    set_prop_checked(cap_, cv::CAP_PROP_BUFFERSIZE, 2, "CAP_PROP_BUFFERSIZE");
+    set_prop_checked(cap_, cv::CAP_PROP_BUFFERSIZE, 2, "CAP_PROP_BUFFERSIZE", log_summary);
     set_prop_checked(cap_, cv::CAP_PROP_FOURCC,
-                     cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), "CAP_PROP_FOURCC");
-    const int selected_width = camera_mode.resolution_known ? camera_mode.width : cfg.width;
-    const int selected_height = camera_mode.resolution_known ? camera_mode.height : cfg.height;
-    set_prop_checked(cap_, cv::CAP_PROP_FRAME_WIDTH, selected_width, "CAP_PROP_FRAME_WIDTH");
-    set_prop_checked(cap_, cv::CAP_PROP_FRAME_HEIGHT, selected_height, "CAP_PROP_FRAME_HEIGHT");
-    set_prop_checked(cap_, cv::CAP_PROP_FPS, cfg.fps, "CAP_PROP_FPS");
+                     cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), "CAP_PROP_FOURCC", log_summary);
+    const int selected_width = camera_mode.resolution_known ? camera_mode.width : cfg_.width;
+    const int selected_height = camera_mode.resolution_known ? camera_mode.height : cfg_.height;
+    set_prop_checked(cap_, cv::CAP_PROP_FRAME_WIDTH, selected_width, "CAP_PROP_FRAME_WIDTH", log_summary);
+    set_prop_checked(cap_, cv::CAP_PROP_FRAME_HEIGHT, selected_height, "CAP_PROP_FRAME_HEIGHT", log_summary);
+    set_prop_checked(cap_, cv::CAP_PROP_FPS, cfg_.fps, "CAP_PROP_FPS", log_summary);
 
     if (camera_mode.fps <= 0.0) {
         camera_mode.fps = cap_.get(cv::CAP_PROP_FPS);
@@ -317,25 +330,27 @@ CameraSource::CameraSource(const CameraConfig& cfg, FrameSlot& slot)
     const int actual_width = static_cast<int>(cap_.get(cv::CAP_PROP_FRAME_WIDTH));
     const int actual_height = static_cast<int>(cap_.get(cv::CAP_PROP_FRAME_HEIGHT));
     const double reported_fps = camera_mode.fps > 0.0 ? camera_mode.fps : 0.0;
-    std::cout << "[CameraSource] Opened " << actual_width << "x" << actual_height
-              << " | requested resolution: " << cfg.width << "x" << cfg.height
-              << " | requested FPS: " << cfg.fps << " | camera accepted FPS: "
-              << reported_fps << " | FOURCC: "
-              << fourcc_str << "\n";
+    if (log_summary) {
+        std::cout << "[CameraSource] Opened " << actual_width << "x" << actual_height
+                  << " | requested resolution: " << cfg_.width << "x" << cfg_.height
+                  << " | requested FPS: " << cfg_.fps << " | camera accepted FPS: "
+                  << reported_fps << " | FOURCC: "
+                  << fourcc_str << "\n";
 
-    if (actual_width > 0 && actual_height > 0 &&
-        (actual_width != cfg.width || actual_height != cfg.height)) {
-        std::cerr << "[CameraSource] Warning: requested resolution " << cfg.width << "x"
-                  << cfg.height << " is unavailable; using " << actual_width << "x"
-                  << actual_height << "\n";
-    }
-    if (reported_fps > 0.0 && std::abs(reported_fps - cfg.fps) > cfg.fps * 0.01) {
-        std::cerr << "[CameraSource] Warning: requested " << cfg.fps
-                  << " FPS, camera accepted " << reported_fps
-                  << " FPS; actual capture rate may differ (see OSD)\n";
+        if (actual_width > 0 && actual_height > 0 &&
+            (actual_width != cfg_.width || actual_height != cfg_.height)) {
+            std::cerr << "[CameraSource] Warning: requested resolution " << cfg_.width << "x"
+                      << cfg_.height << " is unavailable; using " << actual_width << "x"
+                      << actual_height << "\n";
+        }
+        if (reported_fps > 0.0 && std::abs(reported_fps - cfg_.fps) > cfg_.fps * 0.01) {
+            std::cerr << "[CameraSource] Warning: requested " << cfg_.fps
+                      << " FPS, camera accepted " << reported_fps
+                      << " FPS; actual capture rate may differ (see OSD)\n";
+        }
     }
 
-    opened_ = true;
+    return true;
 }
 
 CameraSource::~CameraSource() {
@@ -344,7 +359,7 @@ CameraSource::~CameraSource() {
 
 bool CameraSource::start() {
     std::lock_guard<std::mutex> lock(stop_mtx_);
-    if (!opened_ || worker_.joinable()) {
+    if (!config_valid_ || worker_.joinable()) {
         return false;
     }
     running_.store(true, std::memory_order_release);
@@ -354,16 +369,24 @@ bool CameraSource::start() {
 
 void CameraSource::stop() {
     std::lock_guard<std::mutex> lock(stop_mtx_);
-    if (running_.exchange(false, std::memory_order_acq_rel)) {
-        slot_.stop();
-    }
+    running_.store(false, std::memory_order_release);
+    slot_.stop();
+    retry_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
     if (cap_.isOpened()) {
         cap_.release();
     }
-    opened_ = false;
+    connected_.store(false, std::memory_order_release);
+}
+
+bool CameraSource::wait_for_retry() {
+    // Sleep between retries, but let stop() wake the worker immediately.
+    std::unique_lock<std::mutex> lock(retry_mtx_);
+    return !retry_cv_.wait_for(lock, std::chrono::milliseconds(500), [this]() {
+        return !running_.load(std::memory_order_acquire);
+    });
 }
 
 void CameraSource::capture_loop() {
@@ -372,52 +395,104 @@ void CameraSource::capture_loop() {
     double cap_fps = 0.0;
     int consecutive_retrieve_failures = 0;
     constexpr int kMaxRetrieveFailures = 30;
+    bool retry_wait = false;
+    bool outage_reported = false;
+    bool has_connected_once = false;
+    bool settings_logged = false;
     cv::Mat bgr;
 
     while (running_.load(std::memory_order_acquire)) {
-        if (!cap_.grab()) {
-            if (running_.load(std::memory_order_acquire)) {
-                std::cerr << "[CameraSource] grab() failed or stream ended.\n";
-                slot_.stop();
+        if (retry_wait) {
+            if (!wait_for_retry()) {
+                break;
             }
-            break;
+            retry_wait = false;
+        }
+
+        if (!cap_.isOpened()) {
+            const bool log_summary = !settings_logged;
+            if (!open_camera(!outage_reported, log_summary)) {
+                if (!outage_reported) {
+                    std::cerr << "[CameraSource] Camera unavailable; retrying every 500 ms\n";
+                    outage_reported = true;
+                }
+                retry_wait = true;
+                continue;
+            }
+            settings_logged = true;
+        }
+
+        has_last_grab = false;
+        cap_fps = 0.0;
+        consecutive_retrieve_failures = 0;
+        bool stream_failed = false;
+        while (running_.load(std::memory_order_acquire)) {
+            if (!cap_.grab()) {
+                stream_failed = true;
+                break;
+            }
+
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            auto t_cap = std::chrono::steady_clock::now();
+
+            if (!cap_.retrieve(bgr) || bgr.empty()) {
+                consecutive_retrieve_failures++;
+                if (consecutive_retrieve_failures >= kMaxRetrieveFailures && !outage_reported) {
+                    std::cerr << "[CameraSource] retrieve() failed or returned empty frame ("
+                              << consecutive_retrieve_failures << ").\n";
+                }
+                if (consecutive_retrieve_failures >= kMaxRetrieveFailures) {
+                    stream_failed = true;
+                    break;
+                }
+                continue;
+            }
+            consecutive_retrieve_failures = 0;
+
+            // Treat the camera as connected only after a frame is received.
+            if (!connected_.exchange(true, std::memory_order_acq_rel)) {
+                std::cout << (has_connected_once ? "[CameraSource] Camera reconnected\n"
+                                                 : "[CameraSource] Camera connected\n");
+                has_connected_once = true;
+            }
+            outage_reported = false;
+
+            if (has_last_grab) {
+                double dt = std::chrono::duration<double>(t_cap - last_grab).count();
+                if (dt > 1e-4) {
+                    double inst_fps = 1.0 / dt;
+                    // Smooth timing jitter while still following sustained rate changes.
+                    double alpha = 1.0 - std::exp(-dt / 0.5);
+                    cap_fps = (cap_fps == 0.0) ? inst_fps
+                                               : ((1.0 - alpha) * cap_fps + alpha * inst_fps);
+                }
+            }
+            last_grab = t_cap;
+            has_last_grab = true;
+
+            slot_.push(bgr, t_cap, cap_fps);
         }
 
         if (!running_.load(std::memory_order_acquire)) {
             break;
         }
-
-        auto t_cap = std::chrono::steady_clock::now();
-
-        if (!cap_.retrieve(bgr) || bgr.empty()) {
-            consecutive_retrieve_failures++;
-            if (consecutive_retrieve_failures == 1 ||
-                consecutive_retrieve_failures >= kMaxRetrieveFailures) {
-                std::cerr << "[CameraSource] retrieve() failed or returned empty frame ("
-                          << consecutive_retrieve_failures << ").\n";
+        if (stream_failed) {
+            cap_.release();
+            const bool was_connected = connected_.exchange(false, std::memory_order_acq_rel);
+            if (was_connected || !outage_reported) {
+                std::cerr << "[CameraSource] Video unavailable; retrying every 500 ms\n";
             }
-            if (consecutive_retrieve_failures >= kMaxRetrieveFailures) {
-                slot_.stop();
-                break;
-            }
-            continue;
+            outage_reported = true;
+            retry_wait = true;
         }
-        consecutive_retrieve_failures = 0;
-
-        if (has_last_grab) {
-            double dt = std::chrono::duration<double>(t_cap - last_grab).count();
-            if (dt > 1e-4) {
-                double inst_fps = 1.0 / dt;
-                // Smooth timing jitter while still following sustained rate changes.
-                double alpha = 1.0 - std::exp(-dt / 0.5);
-                cap_fps = (cap_fps == 0.0) ? inst_fps
-                                           : ((1.0 - alpha) * cap_fps + alpha * inst_fps);
-            }
-        }
-        last_grab = t_cap;
-        has_last_grab = true;
-
-        slot_.push(bgr, t_cap, cap_fps);
     }
+
+    if (cap_.isOpened()) {
+        cap_.release();
+    }
+    connected_.store(false, std::memory_order_release);
 }
 
