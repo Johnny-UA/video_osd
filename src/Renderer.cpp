@@ -166,19 +166,15 @@ void Renderer::draw_osd(cv::Mat& image, const Frame& frame, double latency_ms) c
     cv::Size sz1 = cv::getTextSize(text1, font, scale, thickness, &baseline1);
     cv::Size sz2 = cv::getTextSize(text2, font, scale, thickness, &baseline2);
 
-    const int box_w = std::min(std::max(sz1.width, sz2.width) + 2 * pad, image.cols - margin);
-    const int box_h = sz1.height + sz2.height + line_gap + baseline2 + 2 * pad;
-    if (box_w > 0 && box_h > 0 && margin + box_h <= image.rows) {
-        cv::Rect bg(margin, margin, box_w, box_h);
-        cv::rectangle(image, bg, cv::Scalar(0, 0, 0), cv::FILLED);
-    }
-
     const cv::Scalar color1 = (image.channels() == 1) ? cv::Scalar(255) : cv::Scalar(0, 255, 0);
     const cv::Scalar color2 = (image.channels() == 1) ? cv::Scalar(220) : cv::Scalar(0, 255, 255);
 
     const cv::Point org1(margin + pad, margin + pad + sz1.height);
     const cv::Point org2(margin + pad, org1.y + line_gap + sz2.height);
 
+    const int outline_thickness = thickness + 2;
+    cv::putText(image, text1, org1, font, scale, cv::Scalar(0, 0, 0), outline_thickness, cv::LINE_AA);
+    cv::putText(image, text2, org2, font, scale, cv::Scalar(0, 0, 0), outline_thickness, cv::LINE_AA);
     cv::putText(image, text1, org1, font, scale, color1, thickness, cv::LINE_AA);
     cv::putText(image, text2, org2, font, scale, color2, thickness, cv::LINE_AA);
 }
