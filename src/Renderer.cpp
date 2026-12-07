@@ -1,6 +1,5 @@
 #include "Renderer.hpp"
 #include <opencv2/core.hpp>
-#include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
@@ -13,15 +12,8 @@ Renderer::Renderer(std::string window_name, bool fullscreen)
       fullscreen_(fullscreen) {}
 
 Renderer::~Renderer() {
-    if (!window_open_) {
-        return;
-    }
-    try {
-        if (cv::getWindowProperty(win_name_, cv::WND_PROP_VISIBLE) >= 0.0) {
-            cv::destroyWindow(win_name_);
-        }
-    } catch (const cv::Exception&) {
-    }
+    destroy_sdl_objects();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
     window_open_ = false;
 }
 
@@ -29,41 +21,60 @@ bool Renderer::init() {
     if (window_open_) {
         return true;
     }
-    try {
-        cv::namedWindow(win_name_, cv::WINDOW_NORMAL);
-        if (fullscreen_) {
-            cv::setWindowProperty(win_name_, cv::WND_PROP_FULLSCREEN, cv::WINDOW_FULLSCREEN);
-        }
-        window_open_ = true;
-        return true;
-    } catch (const cv::Exception& e) {
-        std::cerr << "[Renderer] Failed to create window: " << e.what() << "\n";
-        window_open_ = false;
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        std::cerr << "[Renderer] Failed to initialize SDL video: " << SDL_GetError() << "\n";
         return false;
     }
+
+    const char* video_driver = SDL_GetCurrentVideoDriver();
+    if (video_driver) {
+        std::clog << "[Renderer] SDL video driver: " << video_driver << "\n";
+    }
+
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    const bool direct_display = video_driver && SDL_strcasecmp(video_driver, "KMSDRM") == 0;
+    if (fullscreen_ || direct_display) {
+        flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
+    window_ = SDL_CreateWindow(win_name_.c_str(), SDL_WINDOWPOS_UNDEFINED,
+                               SDL_WINDOWPOS_UNDEFINED, 1280, 720, flags);
+    if (!window_) {
+        std::cerr << "[Renderer] Failed to create SDL window: " << SDL_GetError() << "\n";
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return false;
+    }
+
+    renderer_ = SDL_CreateRenderer(window_, -1,
+                                   SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer_) {
+        renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!renderer_) {
+        std::cerr << "[Renderer] Failed to create SDL renderer: " << SDL_GetError() << "\n";
+        destroy_sdl_objects();
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return false;
+    }
+
+    window_open_ = true;
+    return true;
 }
 
 bool Renderer::poll_events() {
     if (!window_open_) {
         return false;
     }
-    try {
-        int key = cv::waitKey(1);
-        if (key != -1) {
-            int ch = key & 0xFF;
-            if (ch == 'q' || ch == 'Q' || ch == 27) {
-                return false;
-            }
-        }
-        if (cv::getWindowProperty(win_name_, cv::WND_PROP_VISIBLE) < 1.0) {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_QUIT ||
+            (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) ||
+            (event.type == SDL_KEYDOWN &&
+             (event.key.keysym.sym == SDLK_q || event.key.keysym.sym == SDLK_ESCAPE))) {
             window_open_ = false;
             return false;
         }
-        return true;
-    } catch (const cv::Exception&) {
-        window_open_ = false;
-        return false;
     }
+    return true;
 }
 
 bool Renderer::render(Frame& frame) {
@@ -91,13 +102,15 @@ bool Renderer::render(Frame& frame) {
 
     try {
         draw_osd(frame.image, frame, latency_ms);
-        cv::imshow(win_name_, frame.image);
         waiting_overlay_shown_ = false;
     } catch (const cv::Exception& e) {
         std::cerr << "[Renderer] Render error: " << e.what() << "\n";
         return false;
     }
 
+    if (!present(frame.image)) {
+        return false;
+    }
     return poll_events();
 }
 
@@ -126,7 +139,9 @@ bool Renderer::show_waiting(cv::Mat& last_image) {
         try {
             cv::putText(last_image, message, origin, font, scale,
                         cv::Scalar(0, 0, 255), thickness, cv::LINE_AA);
-            cv::imshow(win_name_, last_image);
+            if (!present(last_image)) {
+                return false;
+            }
             waiting_overlay_shown_ = true;
         } catch (const cv::Exception& e) {
             std::cerr << "[Renderer] Waiting overlay error: " << e.what() << "\n";
@@ -135,6 +150,78 @@ bool Renderer::show_waiting(cv::Mat& last_image) {
     }
 
     return poll_events();
+}
+
+bool Renderer::present(const cv::Mat& image) {
+    if (image.empty()) {
+        return true;
+    }
+
+    cv::Mat converted;
+    const cv::Mat* source = &image;
+    if (image.depth() != CV_8U) {
+        image.convertTo(converted, CV_MAKETYPE(CV_8U, image.channels()));
+        source = &converted;
+    }
+
+    switch (source->channels()) {
+        case 1:
+            cv::cvtColor(*source, upload_image_, cv::COLOR_GRAY2BGRA);
+            break;
+        case 3:
+            cv::cvtColor(*source, upload_image_, cv::COLOR_BGR2BGRA);
+            break;
+        case 4:
+            source->copyTo(upload_image_);
+            break;
+        default:
+            std::cerr << "[Renderer] Unsupported frame channel count: "
+                      << source->channels() << "\n";
+            return false;
+    }
+
+    if (!texture_ || texture_width_ != image.cols || texture_height_ != image.rows) {
+        if (texture_) {
+            SDL_DestroyTexture(texture_);
+        }
+        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_BGRA32,
+                                     SDL_TEXTUREACCESS_STREAMING, image.cols, image.rows);
+        if (!texture_) {
+            std::cerr << "[Renderer] Failed to create frame texture: " << SDL_GetError() << "\n";
+            texture_width_ = 0;
+            texture_height_ = 0;
+            return false;
+        }
+        texture_width_ = image.cols;
+        texture_height_ = image.rows;
+    }
+
+    if (SDL_UpdateTexture(texture_, nullptr, upload_image_.data,
+                          static_cast<int>(upload_image_.step)) != 0 ||
+        SDL_RenderClear(renderer_) != 0 ||
+        SDL_RenderCopy(renderer_, texture_, nullptr, nullptr) != 0) {
+        std::cerr << "[Renderer] Failed to upload or draw frame: " << SDL_GetError() << "\n";
+        return false;
+    }
+    SDL_RenderPresent(renderer_);
+    return true;
+}
+
+void Renderer::destroy_sdl_objects() {
+    if (texture_) {
+        SDL_DestroyTexture(texture_);
+        texture_ = nullptr;
+    }
+    if (renderer_) {
+        SDL_DestroyRenderer(renderer_);
+        renderer_ = nullptr;
+    }
+    if (window_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    texture_width_ = 0;
+    texture_height_ = 0;
 }
 
 void Renderer::draw_osd(cv::Mat& image, const Frame& frame, double latency_ms) const {
