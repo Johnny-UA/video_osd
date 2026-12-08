@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -54,6 +55,22 @@ bool Renderer::init() {
         destroy_sdl_objects();
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return false;
+    }
+
+    SDL_RendererInfo renderer_info{};
+    if (SDL_GetRendererInfo(renderer_, &renderer_info) == 0) {
+        for (Uint32 i = 0; i < renderer_info.num_texture_formats; ++i) {
+            if (renderer_info.texture_formats[i] == SDL_PIXELFORMAT_BGR24) {
+                bgr24_supported_ = true;
+                break;
+            }
+        }
+    } else {
+        std::cerr << "[Renderer] Could not query SDL texture formats: "
+                  << SDL_GetError() << "; using BGRA32\n";
+    }
+    if (!bgr24_supported_) {
+        std::clog << "[Renderer] BGR24 textures unavailable; using BGRA32\n";
     }
 
     window_open_ = true;
@@ -165,7 +182,7 @@ bool Renderer::present(const cv::Mat& image) {
     }
 
     const bool can_upload_bgr24 = image.depth() == CV_8U &&
-                                 image.channels() == 3 && !bgr24_rejected_;
+                                  image.channels() == 3 && bgr24_supported_;
     Uint32 requested_format = can_upload_bgr24 ? SDL_PIXELFORMAT_BGR24
                                                 : SDL_PIXELFORMAT_BGRA32;
 
@@ -187,7 +204,7 @@ bool Renderer::present(const cv::Mat& image) {
         if (!texture_ && requested_format == SDL_PIXELFORMAT_BGR24) {
             std::cerr << "[Renderer] BGR24 texture unavailable (" << SDL_GetError()
                       << "); using BGRA32 fallback\n";
-            bgr24_rejected_ = true;
+            bgr24_supported_ = false;
             requested_format = SDL_PIXELFORMAT_BGRA32;
             texture_ = SDL_CreateTexture(renderer_, requested_format, SDL_TEXTUREACCESS_STREAMING,
                                          image.cols, image.rows);
@@ -215,7 +232,7 @@ bool Renderer::present(const cv::Mat& image) {
                       << " for BGR24; using BGRA32 fallback\n";
             SDL_DestroyTexture(texture_);
             texture_ = nullptr;
-            bgr24_rejected_ = true;
+            bgr24_supported_ = false;
             requested_format = SDL_PIXELFORMAT_BGRA32;
             texture_ = SDL_CreateTexture(renderer_, requested_format, SDL_TEXTUREACCESS_STREAMING,
                                          image.cols, image.rows);
@@ -270,11 +287,33 @@ bool Renderer::present(const cv::Mat& image) {
         upload = &upload_image_;
     }
 
-    if (SDL_UpdateTexture(texture_, nullptr, upload->data,
-                          static_cast<int>(upload->step)) != 0 ||
-        SDL_RenderClear(renderer_) != 0 ||
+    void* texture_pixels = nullptr;
+    int texture_pitch = 0;
+    if (SDL_LockTexture(texture_, nullptr, &texture_pixels, &texture_pitch) != 0) {
+        std::cerr << "[Renderer] Failed to lock frame texture: " << SDL_GetError() << "\n";
+        return false;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(upload->cols) * upload->elemSize();
+    if (texture_pitch < 0 || static_cast<size_t>(texture_pitch) < row_bytes) {
+        SDL_UnlockTexture(texture_);
+        std::cerr << "[Renderer] SDL texture pitch is smaller than the frame row\n";
+        return false;
+    }
+    if (upload->isContinuous() && static_cast<size_t>(texture_pitch) == upload->step) {
+        std::memcpy(texture_pixels, upload->data, row_bytes * upload->rows);
+    } else {
+        auto* destination = static_cast<Uint8*>(texture_pixels);
+        for (int row = 0; row < upload->rows; ++row) {
+            std::memcpy(destination + static_cast<size_t>(row) * texture_pitch,
+                        upload->ptr(row), row_bytes);
+        }
+    }
+    SDL_UnlockTexture(texture_);
+
+    if (SDL_RenderClear(renderer_) != 0 ||
         SDL_RenderCopy(renderer_, texture_, nullptr, nullptr) != 0) {
-        std::cerr << "[Renderer] Failed to upload or draw frame: " << SDL_GetError() << "\n";
+        std::cerr << "[Renderer] Failed to draw frame: " << SDL_GetError() << "\n";
         return false;
     }
     SDL_RenderPresent(renderer_);

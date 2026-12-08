@@ -33,7 +33,7 @@ private:
     Uint32 texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
     int texture_width_ = 0;
     int texture_height_ = 0;
-    bool bgr24_rejected_ = false;
+    bool bgr24_supported_ = false;
     cv::Mat upload_image_;
     std::chrono::steady_clock::time_point last_render_{};
     double render_fps_ = 0.0;
