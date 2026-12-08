@@ -30,8 +30,10 @@ private:
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     SDL_Texture* texture_ = nullptr;
+    Uint32 texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
     int texture_width_ = 0;
     int texture_height_ = 0;
+    bool bgr24_rejected_ = false;
     cv::Mat upload_image_;
     std::chrono::steady_clock::time_point last_render_{};
     double render_fps_ = 0.0;

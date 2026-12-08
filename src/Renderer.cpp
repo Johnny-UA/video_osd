@@ -164,40 +164,114 @@ bool Renderer::present(const cv::Mat& image) {
         source = &converted;
     }
 
-    switch (source->channels()) {
-        case 1:
-            cv::cvtColor(*source, upload_image_, cv::COLOR_GRAY2BGRA);
-            break;
-        case 3:
-            cv::cvtColor(*source, upload_image_, cv::COLOR_BGR2BGRA);
-            break;
-        case 4:
-            source->copyTo(upload_image_);
-            break;
-        default:
-            std::cerr << "[Renderer] Unsupported frame channel count: "
-                      << source->channels() << "\n";
-            return false;
+    const bool can_upload_bgr24 = image.depth() == CV_8U &&
+                                 image.channels() == 3 && !bgr24_rejected_;
+    Uint32 requested_format = can_upload_bgr24 ? SDL_PIXELFORMAT_BGR24
+                                                : SDL_PIXELFORMAT_BGRA32;
+
+    if (source->channels() != 1 && source->channels() != 3 && source->channels() != 4) {
+        std::cerr << "[Renderer] Unsupported frame channel count: "
+                  << source->channels() << "\n";
+        return false;
     }
 
-    if (!texture_ || texture_width_ != image.cols || texture_height_ != image.rows) {
+    if (!texture_ || texture_width_ != image.cols || texture_height_ != image.rows ||
+        texture_format_ != requested_format) {
         if (texture_) {
             SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
         }
-        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_BGRA32,
-                                     SDL_TEXTUREACCESS_STREAMING, image.cols, image.rows);
+
+        texture_ = SDL_CreateTexture(renderer_, requested_format, SDL_TEXTUREACCESS_STREAMING,
+                                     image.cols, image.rows);
+        if (!texture_ && requested_format == SDL_PIXELFORMAT_BGR24) {
+            std::cerr << "[Renderer] BGR24 texture unavailable (" << SDL_GetError()
+                      << "); using BGRA32 fallback\n";
+            bgr24_rejected_ = true;
+            requested_format = SDL_PIXELFORMAT_BGRA32;
+            texture_ = SDL_CreateTexture(renderer_, requested_format, SDL_TEXTUREACCESS_STREAMING,
+                                         image.cols, image.rows);
+        }
+
         if (!texture_) {
             std::cerr << "[Renderer] Failed to create frame texture: " << SDL_GetError() << "\n";
+            texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
             texture_width_ = 0;
             texture_height_ = 0;
             return false;
+        }
+
+        Uint32 actual_format = SDL_PIXELFORMAT_UNKNOWN;
+        if (SDL_QueryTexture(texture_, &actual_format, nullptr, nullptr, nullptr) != 0) {
+            std::cerr << "[Renderer] Failed to query frame texture: " << SDL_GetError() << "\n";
+            SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
+            return false;
+        }
+
+        if (requested_format == SDL_PIXELFORMAT_BGR24 && actual_format != SDL_PIXELFORMAT_BGR24) {
+            std::cerr << "[Renderer] SDL selected " << SDL_GetPixelFormatName(actual_format)
+                      << " for BGR24; using BGRA32 fallback\n";
+            SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            bgr24_rejected_ = true;
+            requested_format = SDL_PIXELFORMAT_BGRA32;
+            texture_ = SDL_CreateTexture(renderer_, requested_format, SDL_TEXTUREACCESS_STREAMING,
+                                         image.cols, image.rows);
+            if (texture_ &&
+                SDL_QueryTexture(texture_, &actual_format, nullptr, nullptr, nullptr) != 0) {
+                std::cerr << "[Renderer] Failed to query BGRA32 fallback texture: "
+                          << SDL_GetError() << "\n";
+                SDL_DestroyTexture(texture_);
+                texture_ = nullptr;
+            }
+        }
+
+        if (!texture_) {
+            std::cerr << "[Renderer] Failed to create frame texture: " << SDL_GetError() << "\n";
+            texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
+            texture_width_ = 0;
+            texture_height_ = 0;
+            return false;
+        }
+        if (actual_format != requested_format) {
+            std::cerr << "[Renderer] SDL texture format mismatch: requested "
+                      << SDL_GetPixelFormatName(requested_format) << ", got "
+                      << SDL_GetPixelFormatName(actual_format) << "\n";
+            SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
+            return false;
+        }
+        texture_format_ = actual_format;
+        if (texture_format_ == SDL_PIXELFORMAT_BGR24) {
+            std::clog << "[Renderer] Using BGR24 SDL texture\n";
         }
         texture_width_ = image.cols;
         texture_height_ = image.rows;
     }
 
-    if (SDL_UpdateTexture(texture_, nullptr, upload_image_.data,
-                          static_cast<int>(upload_image_.step)) != 0 ||
+    const cv::Mat* upload = source;
+    if (texture_format_ == SDL_PIXELFORMAT_BGRA32) {
+        switch (source->channels()) {
+            case 1:
+                cv::cvtColor(*source, upload_image_, cv::COLOR_GRAY2BGRA);
+                break;
+            case 3:
+                cv::cvtColor(*source, upload_image_, cv::COLOR_BGR2BGRA);
+                break;
+            case 4:
+                source->copyTo(upload_image_);
+                break;
+            default:
+                return false;
+        }
+        upload = &upload_image_;
+    }
+
+    if (SDL_UpdateTexture(texture_, nullptr, upload->data,
+                          static_cast<int>(upload->step)) != 0 ||
         SDL_RenderClear(renderer_) != 0 ||
         SDL_RenderCopy(renderer_, texture_, nullptr, nullptr) != 0) {
         std::cerr << "[Renderer] Failed to upload or draw frame: " << SDL_GetError() << "\n";
@@ -212,6 +286,7 @@ void Renderer::destroy_sdl_objects() {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
     }
+    texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
     if (renderer_) {
         SDL_DestroyRenderer(renderer_);
         renderer_ = nullptr;
