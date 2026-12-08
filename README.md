@@ -62,3 +62,7 @@ If the camera is unavailable at startup or disconnects while running, the app di
 - **V4L2** provides Linux-specific camera format and frame-size enumeration, frame-interval negotiation, and camera controls. This lets the app request MJPG modes and report what the camera accepts.
 - **OpenCV** provides the V4L2 video-capture interface and image operations used to prepare frames and draw the OSD.
 - **SDL2** presents frames and handles display events. Its video backends support both desktop windows and direct KMSDRM output, while using the same rendering path in the app.
+
+## Possible bottlenecks (fixed) ✅
+
+While analyzing possible bottlenecks, discovered BGRA conversion and SDL_UpdateTexture instead of SDL_LockTexture rendering -- optimized both.)
